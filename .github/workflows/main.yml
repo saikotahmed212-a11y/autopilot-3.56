@@ -24,6 +24,7 @@ jobs:
         run: |
           set -euo pipefail
           BUILD_DIR="${{ github.workspace }}/build_src"
+          rm -rf "$BUILD_DIR"
           mkdir -p "$BUILD_DIR"
 
           if [ -f "AutoPilot-Android.zip" ]; then
@@ -58,13 +59,17 @@ jobs:
           echo "Resolved PROJECT_DIR=$BUILD_DIR"
           ls -la "$BUILD_DIR"
 
-      - name: Verify 500-Device Registry & Zero Hardcoded Proxies
+      - name: Verify 500-Device Registry, Shizuku & Zero Legacy Names
         shell: bash
         run: |
           set -euo pipefail
           cd "$PROJECT_DIR"
           test -f "app/src/main/java/com/autopilot/app/device/DeviceProfileRegistry.kt"
           test -f "app/src/main/aidl/com/autopilot/app/shizuku/IShellUserService.aidl"
+          grep -q "EXPECTED_WINDOWS_COUNT = 200" app/src/main/java/com/autopilot/app/device/DeviceProfileRegistry.kt
+          grep -q "EXPECTED_MAC_COUNT = 150" app/src/main/java/com/autopilot/app/device/DeviceProfileRegistry.kt
+          grep -q "EXPECTED_IPHONE_COUNT = 150" app/src/main/java/com/autopilot/app/device/DeviceProfileRegistry.kt
+          grep -q "EXPECTED_TOTAL_COUNT = 500" app/src/main/java/com/autopilot/app/device/DeviceProfileRegistry.kt
           if grep -rn "Rufus\|Vazquez" app/src/; then
             echo "::error::Forbidden legacy name found!"
             exit 1
@@ -77,42 +82,42 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Set up Android SDK & Install Platform 35
+      - name: Configure Preinstalled Android SDK (Platform 35 & Build Tools 35.0.0)
         shell: bash
         run: |
           set -euo pipefail
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          mkdir -p "$SDK_DIR"
 
-          if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
-            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
-          else
-            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1 || true)"
-          fi
+          SDKMANAGER=""
+          for candidate in \
+            "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" \
+            "$SDK_DIR/cmdline-tools/bin/sdkmanager" \
+            "$(find "$SDK_DIR/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)" \
+            "$(command -v sdkmanager || true)"; do
+            if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+              SDKMANAGER="$candidate"
+              break
+            fi
+          done
 
           if [ -z "$SDKMANAGER" ]; then
-            echo "::error::sdkmanager not found in $SDK_ROOT"
-            exit 1
+            mkdir -p "$SDK_DIR/cmdline-tools"
+            TMP_ZIP="/tmp/cmdline-tools.zip"
+            curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o "$TMP_ZIP"
+            unzip -qo "$TMP_ZIP" -d "$SDK_DIR/cmdline-tools"
+            rm -rf "$SDK_DIR/cmdline-tools/latest"
+            mv "$SDK_DIR/cmdline-tools/cmdline-tools" "$SDK_DIR/cmdline-tools/latest"
+            rm -f "$TMP_ZIP"
+            SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
           fi
 
-          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
-          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "sdk.dir=$SDK_DIR" > "$PROJECT_DIR/local.properties"
 
-          echo "Using preinstalled sdkmanager: $SDKMANAGER"
-
-          # Accept SDK licenses safely (ignore SIGPIPE from yes)
-          set +o pipefail
-          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
-          set -o pipefail
-
-          # Install required Platform 35 & Build Tools 35.0.0
-          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
-
-          # Verify installed packages
-          test -d "$SDK_ROOT/platforms/android-35"
-          test -d "$SDK_ROOT/build-tools/35.0.0"
-          echo "Android SDK Platform 35 & Build Tools 35.0.0 ready."
+          yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Set up Gradle 8.10.2
         uses: gradle/actions/setup-gradle@v4
@@ -131,13 +136,12 @@ jobs:
           else
             gradle assembleDebug --stacktrace --no-daemon
           fi
-          echo "Built APKs:"
           find app/build/outputs/apk -type f -name '*.apk' -ls
 
       - name: Upload AutoPilot Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: AutoPilot-debug-apk
+          name: autopilot-debug-apk
           path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 30
